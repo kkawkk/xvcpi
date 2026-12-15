@@ -92,6 +92,19 @@ static int gpio_init(void) {
 
 static int verbose = 0;
 
+//
+// Largest shift accepted: the XVC protocol calls it the vector length, in bytes.
+// Vivado splits its JTAG traffic into shifts of at most this size, and each shift is
+// one network round trip, so a bigger vector means fewer round trips (this matters
+// most for indirect SPI flash programming). The buffers hold twice this (TMS and TDI
+// each up to XVC_VECTOR_LEN bytes), so the server is safe whether a client reads the
+// number as bytes per vector or for both together.
+//
+#define XVC_VECTOR_LEN 32768
+#define STR(x) #x
+#define XSTR(x) STR(x)
+static unsigned char buffer[2 * XVC_VECTOR_LEN], result[XVC_VECTOR_LEN];
+
 static int sread(int fd, void *target, int len) {
   unsigned char *t = target;
   while (len) {
@@ -105,11 +118,10 @@ static int sread(int fd, void *target, int len) {
 }
 
 int handle_data(int fd) {
-  const char xvcInfo[] = "xvcServer_v1.0:2048\n";
+  const char xvcInfo[] = "xvcServer_v1.0:" XSTR(XVC_VECTOR_LEN) "\n";
 
   do {
     char cmd[16];
-    unsigned char buffer[2048], result[1024];
     memset(cmd, 0, 16);
 
     if (sread(fd, cmd, 2) != 1)
@@ -158,11 +170,12 @@ int handle_data(int fd) {
       return 1;
     }
 
-    int nr_bytes = (len + 7) / 8;
-    if (nr_bytes * 2 > sizeof(buffer)) {
-      fprintf(stderr, "buffer size exceeded\n");
+    // Check len before using it: a negative or huge value would overflow nr_bytes.
+    if (len < 0 || len > (int)sizeof(result) * 8) {
+      fprintf(stderr, "bad shift length %d (max %d bits)\n", len, (int)sizeof(result) * 8);
       return 1;
     }
+    int nr_bytes = (len + 7) / 8;
 
     if (sread(fd, buffer, nr_bytes * 2) != 1) {
       fprintf(stderr, "reading data failed\n");
@@ -242,17 +255,22 @@ int main(int argc, char **argv) {
     switch (c) {
     case 'v':
       verbose = 1;
-    case '?':
-      fprintf(stderr, "usage: %s [-v] [-c 0~31] [-m 0~31] [-i 0~31] [-o 0~31]\n", *argv);
-      return 1;
+      break;
     case 'c':
       tck_gpio = atoi(optarg);
+      break;
     case 'm':
       tms_gpio = atoi(optarg);
+      break;
     case 'i':
       tdi_gpio = atoi(optarg);
+      break;
     case 'o':
       tdo_gpio = atoi(optarg);
+      break;
+    default:
+      fprintf(stderr, "usage: %s [-v] [-c 0~31] [-m 0~31] [-i 0~31] [-o 0~31]\n", *argv);
+      return 1;
     }
 
   if (gpio_init() < 1) {
