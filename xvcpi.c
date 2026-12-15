@@ -30,7 +30,6 @@
 #define OUT_GPIO(g) do { gpioSetMode(g, PI_OUTPUT); } while (0)
 
 static uint32_t gpio_xfer(int n, uint32_t tms, uint32_t tdi);
-static int gpio_read(void);
 static void gpio_write(int tck, int tms, int tdi);
 
 static int gpio_init(void);
@@ -41,31 +40,46 @@ static int tms_gpio = 4;
 static int tdi_gpio = 22;
 static int tdo_gpio = 27;
 
-/* Transition delay coefficients */
-static unsigned int jtag_delay = 50;
+// The same pins as bit masks, for writing several of them at once
+static uint32_t tck_mask, tms_mask, tdi_mask, out_mask;
 
+// Busy-wait after each clock edge, in loop iterations (option -d). Each half of the TCK
+// period is this delay plus the time of the GPIO register accesses.
+static unsigned int jtag_delay = 10;
+
+static inline void delay(void) {
+  for (unsigned int i = 0; i < jtag_delay; i++)
+    asm volatile("");
+}
+
+//
+// Clocks out n bits (at most 32), LSB first. Each bit is: TCK low with TMS and TDI set
+// (two register writes: clear the pins that go low, set the ones that go high), wait,
+// read TDO (the target changes it on the falling edge), TCK high (one register write;
+// the target samples TMS and TDI on the rising edge), wait.
+//
 static uint32_t gpio_xfer(int n, uint32_t tms, uint32_t tdi) {
   uint32_t tdo = 0;
 
   for (int i = 0; i < n; i++) {
-    gpio_write(0, tms & 1, tdi & 1);
-    tdo |= gpio_read() << i;
-    gpio_write(1, tms & 1, tdi & 1);
+    uint32_t high = (tms & 1 ? tms_mask : 0) | (tdi & 1 ? tdi_mask : 0);
+    gpioWrite_Bits_0_31_Clear(out_mask & ~high); // includes TCK
+    gpioWrite_Bits_0_31_Set(high);
+    delay();
+    tdo |= ((gpioRead_Bits_0_31() >> tdo_gpio) & 1) << i;
+    gpioWrite_Bits_0_31_Set(tck_mask);
+    delay();
     tms >>= 1;
     tdi >>= 1;
   }
   return tdo;
 }
 
-static int gpio_read(void) { return gpioRead(tdo_gpio); }
-
 static void gpio_write(int tck, int tms, int tdi) {
-  gpioWrite(tck_gpio, tck);
-  gpioWrite(tms_gpio, tms);
-  gpioWrite(tdi_gpio, tdi);
-
-  for (unsigned int i = 0; i < jtag_delay; i++)
-    asm volatile("");
+  uint32_t high = (tck ? tck_mask : 0) | (tms ? tms_mask : 0) | (tdi ? tdi_mask : 0);
+  gpioWrite_Bits_0_31_Clear(out_mask & ~high);
+  gpioWrite_Bits_0_31_Set(high);
+  delay();
 }
 
 // Ctrl+C: release the GPIOs and quit. Returning instead would leave the program running
@@ -82,6 +96,11 @@ static int gpio_init(void) {
   }
 
   gpioSetSignalFunc(SIGINT, stop_running);
+
+  tck_mask = 1u << tck_gpio;
+  tms_mask = 1u << tms_gpio;
+  tdi_mask = 1u << tdi_gpio;
+  out_mask = tck_mask | tms_mask | tdi_mask;
 
   INP_GPIO(tdo_gpio);
 
@@ -262,42 +281,21 @@ int handle_data(int fd) {
 
     gpio_write(0, 1, 1);
 
-    int bytesLeft = nr_bytes;
-    int bitsLeft = len;
-    int byteIndex = 0;
-    uint32_t tdi, tms, tdo;
-
-    while (bytesLeft > 0) {
-      tms = 0;
-      tdi = 0;
-      tdo = 0;
-      if (bytesLeft >= 4) {
-        memcpy(&tms, &buffer[byteIndex], 4);
-        memcpy(&tdi, &buffer[byteIndex + nr_bytes], 4);
-        tdo = gpio_xfer(32, tms, tdi);
-        memcpy(&result[byteIndex], &tdo, 4);
-        bytesLeft -= 4;
-        bitsLeft -= 32;
-        byteIndex += 4;
-        if (verbose) {
-          printf("LEN : 0x%08x\n", 32);
-          printf("TMS : 0x%08x\n", tms);
-          printf("TDI : 0x%08x\n", tdi);
-          printf("TDO : 0x%08x\n", tdo);
-        }
-      } else {
-        memcpy(&tms, &buffer[byteIndex], bytesLeft);
-        memcpy(&tdi, &buffer[byteIndex + nr_bytes], bytesLeft);
-        tdo = gpio_xfer(bitsLeft, tms, tdi);
-        memcpy(&result[byteIndex], &tdo, bytesLeft);
-        bytesLeft = 0;
-        if (verbose) {
-          printf("LEN : 0x%08x\n", bitsLeft);
-          printf("TMS : 0x%08x\n", tms);
-          printf("TDI : 0x%08x\n", tdi);
-          printf("TDO : 0x%08x\n", tdo);
-        }
-        break;
+    // 32 bits at a time; the last chunk clocks only the bits that are left (before, a
+    // length of 25..31 bits mod 32 got a whole 4 bytes, so up to 7 extra TCK cycles)
+    for (int byteIndex = 0, bitsLeft = len; bitsLeft > 0; byteIndex += 4, bitsLeft -= 32) {
+      int bits = bitsLeft < 32 ? bitsLeft : 32;
+      int bytes = (bits + 7) / 8;
+      uint32_t tms = 0, tdi = 0, tdo;
+      memcpy(&tms, &buffer[byteIndex], bytes);
+      memcpy(&tdi, &buffer[byteIndex + nr_bytes], bytes);
+      tdo = gpio_xfer(bits, tms, tdi);
+      memcpy(&result[byteIndex], &tdo, bytes);
+      if (verbose) {
+        printf("LEN : 0x%08x\n", bits);
+        printf("TMS : 0x%08x\n", tms);
+        printf("TDI : 0x%08x\n", tdi);
+        printf("TDO : 0x%08x\n", tdo);
       }
     }
 
@@ -333,7 +331,7 @@ int main(int argc, char **argv) {
 
   opterr = 0;
 
-  while ((c = getopt(argc, argv, "vc:m:i:o:")) != -1)
+  while ((c = getopt(argc, argv, "vc:m:i:o:d:")) != -1)
     switch (c) {
     case 'v':
       verbose = 1;
@@ -350,8 +348,18 @@ int main(int argc, char **argv) {
     case 'o':
       tdo_gpio = atoi(optarg);
       break;
+    case 'd':
+      jtag_delay = atoi(optarg);
+      break;
     default:
-      fprintf(stderr, "usage: %s [-v] [-c 0~31] [-m 0~31] [-i 0~31] [-o 0~31]\n", *argv);
+      fprintf(stderr, "usage: %s [-v] [-c 0~31] [-m 0~31] [-i 0~31] [-o 0~31] [-d delay]\n", *argv);
+      return 1;
+    }
+
+  int pins[] = {tck_gpio, tms_gpio, tdi_gpio, tdo_gpio};
+  for (unsigned p = 0; p < sizeof pins / sizeof *pins; p++)
+    if (pins[p] < 0 || pins[p] > 31) {
+      fprintf(stderr, "GPIO %d out of range: the pins must be 0..31\n", pins[p]);
       return 1;
     }
 
@@ -362,6 +370,7 @@ int main(int argc, char **argv) {
 
   fprintf(stderr, "XVCPI initialized with: \n");
   fprintf(stderr, "  tck:gpio[%d], tms:gpio[%d], tdi:gpio[%d], tdo:gpio[%d]\n", tck_gpio, tms_gpio, tdi_gpio, tdo_gpio);
+  fprintf(stderr, "  delay: %u\n", jtag_delay);
 
   s = socket(AF_INET, SOCK_STREAM, 0);
   if (s < 0) {

@@ -20,6 +20,8 @@ This is a fork of https://github.com/kholia/xvcpi, itself a clone of https://git
 - **Shift lengths are checked**: a negative or too large length closes the connection instead of being used.
 - **Ctrl+C exits cleanly** (before, the server kept running with pigpio shut down and logged an error for every GPIO write).
 - **Makefile links on current Raspberry Pi OS** (libraries after the object file).
+- **Faster GPIO**: each clock edge writes all the pins at once through pigpio's bank registers (before, three `gpioWrite()` calls per edge plus a `gpioRead()`), and the delay per edge is an option (`-d`, default 10; was a fixed 50).
+- **No extra clocks**: a shift whose length is 25..31 bits mod 32 was clocked as a whole 32 bits, sending up to 7 extra TCK cycles to the target.
 - **Transfer statistics**: when Vivado disconnects, the server prints how many shifts it did, their sizes, and how the time split between waiting for Vivado (network round trips), receiving data, clocking the GPIOs and sending results.
 
 
@@ -68,6 +70,7 @@ Start **xvcpi** on the Raspberry Pi (root is needed for GPIO access):
 sudo ./xvcpi                                # default pins
 sudo ./xvcpi -c 17 -m 4 -i 22 -o 27         # pins given explicitly, in any order
 sudo ./xvcpi -v                             # verbose: log every command
+sudo ./xvcpi -d 0                           # no delay per clock edge: fastest (see Speed)
 ```
 
 It prints the pins it uses at startup. Stop it with Ctrl+C.
@@ -96,6 +99,8 @@ Documentation:
 
 
 ### Speed
+
+`-d` sets a busy-wait after each clock edge (default 10 loop iterations); half a TCK period is that plus the time of the GPIO register accesses. Lower is faster until the target or the wiring cannot keep up: then Vivado reports errors such as a wrong IDCODE or a failed program. Long jumper wires may need a larger delay. The statistics the server prints when Vivado disconnects show the rate reached (`time on GPIO ... kbit/s`).
 
 Bitbanging GPIO over the network is slow compared with a USB JTAG cable. Loading a bitstream into the FPGA is reasonably quick, but programming SPI flash through Vivado takes many small round trips; a wired network connection to the Pi helps. If speed matters, use a USB JTAG cable (e.g. an FT2232H board with `xc3sprog` or `openFPGALoader`), or run `openFPGALoader` on the Pi itself to program the flash without the network.
 
