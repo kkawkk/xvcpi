@@ -20,7 +20,7 @@ This is a fork of https://github.com/kholia/xvcpi, itself a clone of https://git
 - **Shift lengths are checked**: a negative or too large length closes the connection instead of being used.
 - **Ctrl+C exits cleanly** (before, the server kept running with pigpio shut down and logged an error for every GPIO write).
 - **Makefile links on current Raspberry Pi OS** (libraries after the object file).
-- **Faster GPIO**: each clock edge writes all the pins at once through pigpio's bank registers, then reads them back once so the edge is on the wire before the delay starts (before, three `gpioWrite()` calls per edge, each with a read-modify-write of the pin mode, plus a `gpioRead()`), and the delay per edge is an option (`-d`, default 10; was a fixed 50).
+- **Faster GPIO**: the pins are written through pigpio's bank registers instead of `gpioWrite()` (which also sets the pin mode on every call). TCK never changes in the same write as TMS/TDI (switching together, the JTAG scan failed while a design ran in the FPGA), TMS/TDI are only written when they change, and after each change one read of the GPIO block waits until it is on the pins before the delay starts. The delay is an option (`-d`, default 10; was a fixed 50), as is the pin drive strength (`-s`).
 - **No extra clocks**: a shift whose length is 25..31 bits mod 32 was clocked as a whole 32 bits, sending up to 7 extra TCK cycles to the target.
 - **Transfer statistics**: when Vivado disconnects, the server prints how many shifts it did, their sizes, and how the time split between waiting for Vivado (network round trips), receiving data, clocking the GPIOs and sending results.
 
@@ -70,7 +70,8 @@ Start **xvcpi** on the Raspberry Pi (root is needed for GPIO access):
 sudo ./xvcpi                                # default pins
 sudo ./xvcpi -c 17 -m 4 -i 22 -o 27         # pins given explicitly, in any order
 sudo ./xvcpi -v                             # verbose: log every command
-sudo ./xvcpi -d 0                           # no delay per clock edge: fastest (see Speed)
+sudo ./xvcpi -d 0                           # no delay after each pin change: fastest (see Speed)
+sudo ./xvcpi -s 4                           # 4 mA drive strength on GPIO 0..27 (see Speed)
 ```
 
 It prints the pins it uses at startup. Stop it with Ctrl+C.
@@ -100,7 +101,7 @@ Documentation:
 
 ### Speed
 
-`-d` sets a busy-wait after each clock edge (default 10 loop iterations); half a TCK period is that plus the time of the GPIO register accesses. Lower is faster until the target or the wiring cannot keep up: then Vivado reports errors such as a wrong IDCODE or a failed program. Long jumper wires may need a larger delay. The statistics the server prints when Vivado disconnects show the rate reached (`time on GPIO ... kbit/s`).
+`-d` sets a busy-wait after each change of the pins (default 10 loop iterations), counted from when the change is on the pins. Lower is faster until the target or the wiring cannot keep up: then Vivado reports errors such as a wrong IDCODE or a failed program. Long jumper wires may need a larger delay, or slower edges: `-s` sets the drive strength of GPIO 0..27 (1..16 mA; Raspberry Pi OS uses 8) to reduce ringing and crosstalk. It applies to every pin in that range, the UART included. The statistics the server prints when Vivado disconnects show the rate reached (`time on GPIO ... kbit/s`).
 
 Bitbanging GPIO over the network is slow compared with a USB JTAG cable. Loading a bitstream into the FPGA is reasonably quick, but programming SPI flash through Vivado takes many small round trips; a wired network connection to the Pi helps. If speed matters, use a USB JTAG cable (e.g. an FT2232H board with `xc3sprog` or `openFPGALoader`), or run `openFPGALoader` on the Pi itself to program the flash without the network.
 

@@ -41,53 +41,72 @@ static int tdi_gpio = 22;
 static int tdo_gpio = 27;
 
 // The same pins as bit masks, for writing several of them at once
-static uint32_t tck_mask, tms_mask, tdi_mask, out_mask;
+static uint32_t tck_mask, tms_mask, tdi_mask, data_mask;
+// TMS and TDI as they are on the pins now (bits of data_mask), so unchanged ones are not rewritten
+static uint32_t data_now;
 
-// Busy-wait after each clock edge, in loop iterations (option -d). Each half of the TCK
-// period is this delay plus the time of the GPIO register accesses.
+// Busy-wait after each change of the pins, in loop iterations (option -d)
 static unsigned int jtag_delay = 10;
+// GPIO 0..27 drive strength in mA (option -s), 0: leave as it is
+static unsigned int pad_strength = 0;
 
 //
-// Waits after a clock edge. GPIO register writes are posted: the CPU goes on before they
-// reach the pins, so a delay loop alone may run out before the edge is even on the wire.
-// A read of the GPIO block waits for the earlier writes to complete, so the delay counts
-// from the actual edge. (The old gpioWrite() did such a read on every call, when it set
-// the pin mode, so it worked without this.)
+// Waits after a change of the pins. GPIO register writes are posted: the CPU goes on
+// before they reach the pins, so a delay loop alone may run out before the change is even
+// on the wire. A read of the GPIO block waits for the earlier writes to complete, so the
+// delay counts from the actual change.
 //
-static inline void delay(void) {
+static inline void settle(void) {
   (void)gpioRead_Bits_0_31();
   for (unsigned int i = 0; i < jtag_delay; i++)
     asm volatile("");
 }
 
+static inline void set_data(uint32_t high) {
+  if (high != data_now) {
+    gpioWrite_Bits_0_31_Clear(data_mask & ~high);
+    gpioWrite_Bits_0_31_Set(high);
+    data_now = high;
+    settle();
+  }
+}
+
 //
-// Clocks out n bits (at most 32), LSB first. Each bit is: TCK low with TMS and TDI set
-// (two register writes: clear the pins that go low, set the ones that go high), wait
-// (see delay()), read TDO (the target changes it on the falling edge), TCK high (one register write;
-// the target samples TMS and TDI on the rising edge), wait.
+// Clocks out n bits (at most 32), LSB first. TCK and the data lines never change in the
+// same write: with them switching together the scan failed at any delay while a design
+// was running in the FPGA (crosstalk on the wires). Each bit:
+//   TCK falls (the target changes TDO), settle
+//   TMS and TDI change if needed, settle
+//   TDO is read
+//   TCK rises (the target samples TMS and TDI), settle
 //
 static uint32_t gpio_xfer(int n, uint32_t tms, uint32_t tdi) {
   uint32_t tdo = 0;
 
   for (int i = 0; i < n; i++) {
-    uint32_t high = (tms & 1 ? tms_mask : 0) | (tdi & 1 ? tdi_mask : 0);
-    gpioWrite_Bits_0_31_Clear(out_mask & ~high); // includes TCK
-    gpioWrite_Bits_0_31_Set(high);
-    delay();
+    gpioWrite_Bits_0_31_Clear(tck_mask);
+    settle();
+    set_data((tms & 1 ? tms_mask : 0) | (tdi & 1 ? tdi_mask : 0));
     tdo |= ((gpioRead_Bits_0_31() >> tdo_gpio) & 1) << i;
     gpioWrite_Bits_0_31_Set(tck_mask);
-    delay();
+    settle();
     tms >>= 1;
     tdi >>= 1;
   }
   return tdo;
 }
 
+// Sets the pins in the same order: a falling TCK before the data, a rising one after.
 static void gpio_write(int tck, int tms, int tdi) {
-  uint32_t high = (tck ? tck_mask : 0) | (tms ? tms_mask : 0) | (tdi ? tdi_mask : 0);
-  gpioWrite_Bits_0_31_Clear(out_mask & ~high);
-  gpioWrite_Bits_0_31_Set(high);
-  delay();
+  if (!tck) {
+    gpioWrite_Bits_0_31_Clear(tck_mask);
+    settle();
+  }
+  set_data((tms ? tms_mask : 0) | (tdi ? tdi_mask : 0));
+  if (tck) {
+    gpioWrite_Bits_0_31_Set(tck_mask);
+    settle();
+  }
 }
 
 // Ctrl+C: release the GPIOs and quit. Returning instead would leave the program running
@@ -108,13 +127,18 @@ static int gpio_init(void) {
   tck_mask = 1u << tck_gpio;
   tms_mask = 1u << tms_gpio;
   tdi_mask = 1u << tdi_gpio;
-  out_mask = tck_mask | tms_mask | tdi_mask;
+  data_mask = tms_mask | tdi_mask;
+
+  // Pad 0 is GPIO 0..27; a lower drive strength gives slower edges, less ringing
+  if (pad_strength && gpioSetPad(0, pad_strength) != 0)
+    fprintf(stderr, "could not set the drive strength to %u mA\n", pad_strength);
 
   INP_GPIO(tdo_gpio);
 
   gpioWrite(tdi_gpio, 0);
   gpioWrite(tck_gpio, 0);
   gpioWrite(tms_gpio, 1);
+  data_now = tms_mask;
 
   OUT_GPIO(tdi_gpio);
   OUT_GPIO(tck_gpio);
@@ -339,7 +363,7 @@ int main(int argc, char **argv) {
 
   opterr = 0;
 
-  while ((c = getopt(argc, argv, "vc:m:i:o:d:")) != -1)
+  while ((c = getopt(argc, argv, "vc:m:i:o:d:s:")) != -1)
     switch (c) {
     case 'v':
       verbose = 1;
@@ -359,8 +383,15 @@ int main(int argc, char **argv) {
     case 'd':
       jtag_delay = atoi(optarg);
       break;
+    case 's':
+      pad_strength = atoi(optarg);
+      if (pad_strength < 1 || pad_strength > 16) {
+        fprintf(stderr, "drive strength must be 1..16 mA\n");
+        return 1;
+      }
+      break;
     default:
-      fprintf(stderr, "usage: %s [-v] [-c 0~31] [-m 0~31] [-i 0~31] [-o 0~31] [-d delay]\n", *argv);
+      fprintf(stderr, "usage: %s [-v] [-c 0~31] [-m 0~31] [-i 0~31] [-o 0~31] [-d delay] [-s 1~16 mA]\n", *argv);
       return 1;
     }
 
@@ -378,7 +409,10 @@ int main(int argc, char **argv) {
 
   fprintf(stderr, "XVCPI initialized with: \n");
   fprintf(stderr, "  tck:gpio[%d], tms:gpio[%d], tdi:gpio[%d], tdo:gpio[%d]\n", tck_gpio, tms_gpio, tdi_gpio, tdo_gpio);
-  fprintf(stderr, "  delay: %u\n", jtag_delay);
+  if (pad_strength)
+    fprintf(stderr, "  delay: %u, drive strength: %u mA\n", jtag_delay, pad_strength);
+  else
+    fprintf(stderr, "  delay: %u, drive strength: unchanged\n", jtag_delay);
 
   s = socket(AF_INET, SOCK_STREAM, 0);
   if (s < 0) {
