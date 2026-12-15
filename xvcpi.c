@@ -20,6 +20,7 @@
 #include <sys/socket.h>
 #include <sys/types.h>
 
+#include <getopt.h>
 #include <pigpio.h>
 #include <signal.h>
 
@@ -45,10 +46,25 @@ static uint32_t tck_mask, tms_mask, tdi_mask, data_mask;
 // TMS and TDI as they are on the pins now (bits of data_mask), so unchanged ones are not rewritten
 static uint32_t data_now;
 
-// Busy-wait after each change of the pins, in loop iterations (option -d)
-static unsigned int jtag_delay = 10;
-// GPIO 0..27 drive strength in mA (option -s), 0: leave as it is
-static unsigned int pad_strength = 0;
+//
+// Two ways to drive the pins:
+//  standard (default): upstream's code, unchanged: a gpioWrite() per pin and a fixed
+//    delay; slow (about 1.1 Mbit/s on a Raspberry Pi 4) but tolerant of poor wiring.
+//  fast (-fast, or -d / -s): bank register writes, TCK never switching together with
+//    TMS/TDI, a settle read after each change, then the -d delay; with the drive strength
+//    set by -s. About 3 times faster, but how fast still works depends on the wiring.
+//
+static int fast = 0;
+#define FAST_DELAY 10    // -fast defaults
+#define FAST_STRENGTH 4  // mA
+#define STANDARD_DELAY 50 // upstream's jtag_delay
+
+// Busy-wait after each change of the pins in fast mode, in loop iterations (option -d)
+static unsigned int jtag_delay = FAST_DELAY;
+// GPIO 0..27 drive strength in fast mode, in mA (option -s)
+static unsigned int pad_strength = FAST_STRENGTH;
+// The drive strength found at startup, and whether it is to be restored on exit
+static int pad_strength_found = 0, pad_restore = 0;
 
 //
 // Waits after a change of the pins. GPIO register writes are posted: the CPU goes on
@@ -80,7 +96,7 @@ static inline void set_data(uint32_t high) {
 //   TDO is read
 //   TCK rises (the target samples TMS and TDI), settle
 //
-static uint32_t gpio_xfer(int n, uint32_t tms, uint32_t tdi) {
+static uint32_t fast_xfer(int n, uint32_t tms, uint32_t tdi) {
   uint32_t tdo = 0;
 
   for (int i = 0; i < n; i++) {
@@ -97,7 +113,7 @@ static uint32_t gpio_xfer(int n, uint32_t tms, uint32_t tdi) {
 }
 
 // Sets the pins in the same order: a falling TCK before the data, a rising one after.
-static void gpio_write(int tck, int tms, int tdi) {
+static void fast_write(int tck, int tms, int tdi) {
   if (!tck) {
     gpioWrite_Bits_0_31_Clear(tck_mask);
     settle();
@@ -109,11 +125,54 @@ static void gpio_write(int tck, int tms, int tdi) {
   }
 }
 
+// Upstream's code: each gpioWrite() also sets the pin mode (a read-modify-write of the
+// function select register), which spaces the pin changes out.
+static void standard_write(int tck, int tms, int tdi) {
+  gpioWrite(tck_gpio, tck);
+  gpioWrite(tms_gpio, tms);
+  gpioWrite(tdi_gpio, tdi);
+
+  for (unsigned int i = 0; i < STANDARD_DELAY; i++)
+    asm volatile("");
+}
+
+static uint32_t standard_xfer(int n, uint32_t tms, uint32_t tdi) {
+  uint32_t tdo = 0;
+
+  for (int i = 0; i < n; i++) {
+    standard_write(0, tms & 1, tdi & 1);
+    tdo |= gpioRead(tdo_gpio) << i;
+    standard_write(1, tms & 1, tdi & 1);
+    tms >>= 1;
+    tdi >>= 1;
+  }
+  return tdo;
+}
+
+static uint32_t gpio_xfer(int n, uint32_t tms, uint32_t tdi) {
+  return fast ? fast_xfer(n, tms, tdi) : standard_xfer(n, tms, tdi);
+}
+
+static void gpio_write(int tck, int tms, int tdi) {
+  if (fast)
+    fast_write(tck, tms, tdi);
+  else
+    standard_write(tck, tms, tdi);
+}
+
+// Puts the drive strength back as it was (the setting outlives the program otherwise)
+// and releases the GPIOs.
+static void gpio_close(void) {
+  if (pad_restore)
+    gpioSetPad(0, pad_strength_found);
+  gpioTerminate();
+}
+
 // Ctrl+C: release the GPIOs and quit. Returning instead would leave the program running
 // with pigpio shut down, so every following gpioWrite() would fail and log an error.
 static void stop_running(int sig) {
   (void)sig;
-  gpioTerminate();
+  gpio_close();
   _exit(0);
 }
 
@@ -123,6 +182,7 @@ static int gpio_init(void) {
   }
 
   gpioSetSignalFunc(SIGINT, stop_running);
+  gpioSetSignalFunc(SIGTERM, stop_running);
 
   tck_mask = 1u << tck_gpio;
   tms_mask = 1u << tms_gpio;
@@ -130,8 +190,13 @@ static int gpio_init(void) {
   data_mask = tms_mask | tdi_mask;
 
   // Pad 0 is GPIO 0..27; a lower drive strength gives slower edges, less ringing
-  if (pad_strength && gpioSetPad(0, pad_strength) != 0)
-    fprintf(stderr, "could not set the drive strength to %u mA\n", pad_strength);
+  pad_strength_found = gpioGetPad(0);
+  if (fast) {
+    if (gpioSetPad(0, pad_strength) != 0)
+      fprintf(stderr, "could not set the drive strength to %u mA\n", pad_strength);
+    else
+      pad_restore = pad_strength_found > 0 && (unsigned)pad_strength_found != pad_strength;
+  }
 
   INP_GPIO(tdo_gpio);
 
@@ -363,8 +428,13 @@ int main(int argc, char **argv) {
 
   opterr = 0;
 
-  while ((c = getopt(argc, argv, "vc:m:i:o:d:s:")) != -1)
+  // getopt_long_only, so that -fast works with one dash as well as --fast and -f
+  static const struct option long_options[] = {{"fast", no_argument, 0, 'f'}, {0, 0, 0, 0}};
+  while ((c = getopt_long_only(argc, argv, "vfc:m:i:o:d:s:", long_options, 0)) != -1)
     switch (c) {
+    case 'f':
+      fast = 1;
+      break;
     case 'v':
       verbose = 1;
       break;
@@ -381,9 +451,11 @@ int main(int argc, char **argv) {
       tdo_gpio = atoi(optarg);
       break;
     case 'd':
+      fast = 1;
       jtag_delay = atoi(optarg);
       break;
     case 's':
+      fast = 1;
       pad_strength = atoi(optarg);
       if (pad_strength < 1 || pad_strength > 16) {
         fprintf(stderr, "drive strength must be 1..16 mA\n");
@@ -391,9 +463,15 @@ int main(int argc, char **argv) {
       }
       break;
     default:
-      fprintf(stderr, "usage: %s [-v] [-c 0~31] [-m 0~31] [-i 0~31] [-o 0~31] [-d delay] [-s 1~16 mA]\n", *argv);
+      fprintf(stderr, "usage: %s [-v] [-c 0~31] [-m 0~31] [-i 0~31] [-o 0~31] [-fast] [-d delay] [-s 1~16 mA]\n"
+                      "  -fast: faster GPIO, as -d %d -s %d; -d or -s alone also select it\n",
+              *argv, FAST_DELAY, FAST_STRENGTH);
       return 1;
     }
+  if (optind < argc) {
+    fprintf(stderr, "unexpected argument '%s'\n", argv[optind]);
+    return 1;
+  }
 
   int pins[] = {tck_gpio, tms_gpio, tdi_gpio, tdo_gpio};
   for (unsigned p = 0; p < sizeof pins / sizeof *pins; p++)
@@ -409,15 +487,16 @@ int main(int argc, char **argv) {
 
   fprintf(stderr, "XVCPI initialized with: \n");
   fprintf(stderr, "  tck:gpio[%d], tms:gpio[%d], tdi:gpio[%d], tdo:gpio[%d]\n", tck_gpio, tms_gpio, tdi_gpio, tdo_gpio);
-  if (pad_strength)
-    fprintf(stderr, "  delay: %u, drive strength: %u mA\n", jtag_delay, pad_strength);
+  if (fast)
+    fprintf(stderr, "  fast GPIO: delay %u, drive strength %u mA (was %d mA%s)\n", jtag_delay, pad_strength,
+            pad_strength_found, pad_restore ? ", restored on exit" : "");
   else
-    fprintf(stderr, "  delay: %u, drive strength: unchanged\n", jtag_delay);
+    fprintf(stderr, "  standard GPIO (upstream timing), drive strength %d mA\n", pad_strength_found);
 
   s = socket(AF_INET, SOCK_STREAM, 0);
   if (s < 0) {
     perror("socket");
-    gpioTerminate();
+    gpio_close();
     return 1;
   }
   i = 1;
@@ -428,13 +507,13 @@ int main(int argc, char **argv) {
 
   if (bind(s, (struct sockaddr *)&address, sizeof(address)) < 0) {
     perror("bind");
-    gpioTerminate();
+    gpio_close();
     return 1;
   }
 
   if (listen(s, 0) < 0) {
     perror("listen");
-    gpioTerminate();
+    gpio_close();
     return 1;
   }
 
@@ -496,7 +575,7 @@ int main(int argc, char **argv) {
     }
   }
 
-  gpioTerminate();
+  gpio_close();
   return 0;
 }
 
