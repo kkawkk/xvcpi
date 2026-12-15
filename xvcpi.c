@@ -47,15 +47,23 @@ static uint32_t tck_mask, tms_mask, tdi_mask, out_mask;
 // period is this delay plus the time of the GPIO register accesses.
 static unsigned int jtag_delay = 10;
 
+//
+// Waits after a clock edge. GPIO register writes are posted: the CPU goes on before they
+// reach the pins, so a delay loop alone may run out before the edge is even on the wire.
+// A read of the GPIO block waits for the earlier writes to complete, so the delay counts
+// from the actual edge. (The old gpioWrite() did such a read on every call, when it set
+// the pin mode, so it worked without this.)
+//
 static inline void delay(void) {
+  (void)gpioRead_Bits_0_31();
   for (unsigned int i = 0; i < jtag_delay; i++)
     asm volatile("");
 }
 
 //
 // Clocks out n bits (at most 32), LSB first. Each bit is: TCK low with TMS and TDI set
-// (two register writes: clear the pins that go low, set the ones that go high), wait,
-// read TDO (the target changes it on the falling edge), TCK high (one register write;
+// (two register writes: clear the pins that go low, set the ones that go high), wait
+// (see delay()), read TDO (the target changes it on the falling edge), TCK high (one register write;
 // the target samples TMS and TDI on the rising edge), wait.
 //
 static uint32_t gpio_xfer(int n, uint32_t tms, uint32_t tdi) {

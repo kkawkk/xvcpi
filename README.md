@@ -20,7 +20,7 @@ This is a fork of https://github.com/kholia/xvcpi, itself a clone of https://git
 - **Shift lengths are checked**: a negative or too large length closes the connection instead of being used.
 - **Ctrl+C exits cleanly** (before, the server kept running with pigpio shut down and logged an error for every GPIO write).
 - **Makefile links on current Raspberry Pi OS** (libraries after the object file).
-- **Faster GPIO**: each clock edge writes all the pins at once through pigpio's bank registers (before, three `gpioWrite()` calls per edge plus a `gpioRead()`), and the delay per edge is an option (`-d`, default 10; was a fixed 50).
+- **Faster GPIO**: each clock edge writes all the pins at once through pigpio's bank registers, then reads them back once so the edge is on the wire before the delay starts (before, three `gpioWrite()` calls per edge, each with a read-modify-write of the pin mode, plus a `gpioRead()`), and the delay per edge is an option (`-d`, default 10; was a fixed 50).
 - **No extra clocks**: a shift whose length is 25..31 bits mod 32 was clocked as a whole 32 bits, sending up to 7 extra TCK cycles to the target.
 - **Transfer statistics**: when Vivado disconnects, the server prints how many shifts it did, their sizes, and how the time split between waiting for Vivado (network round trips), receiving data, clocking the GPIOs and sending results.
 
