@@ -10,4 +10,4 @@ clean:
 	rm -f $(PROG) *.o
 
 deps:
-	sudo apt-get install build-essential libusb-dev libftdi-dev wiringpi git cmake pigpio pigpio-tools git make
+	sudo apt-get install build-essential make pigpio

@@ -2,105 +2,106 @@
 
 [Xilinx Virtual Cable](https://github.com/Xilinx/XilinxVirtualCable/) (XVC) is a TCP/IP-based protocol that acts like a JTAG cable and provides a means to access and debug your FPGA or SoC design without using a physical cable.
 
-A full description of Xilinx Virtual Cable in action is provided in the [XAPP1252 application note](https://www.xilinx.com/support/documentation/application_notes/xapp1251-xvc-zynq-petalinux.pdf).
+A full description of Xilinx Virtual Cable in action is provided in the [XAPP1251 application note](https://www.xilinx.com/support/documentation/application_notes/xapp1251-xvc-zynq-petalinux.pdf).
 
-**Xvcpi** implements an XVC server to allow a Xilinx FPGA or SoC to be controlled remotely by Xilinx Vivado using the Xilinx Virtual Cable protocol. Xvcpi uses TCP port 2542.
+**xvcpi** implements an XVC server to allow a Xilinx FPGA or SoC to be controlled remotely by Xilinx Vivado using the Xilinx Virtual Cable protocol. It listens on TCP port 2542.
 
-The **xvcpi** server runs on a Raspberry Pi which is connected, using JTAG, to the target device. **Xvcpi** bitbangs the JTAG control signals on the Pi pins. The bitbanging code was originally extracted from [OpenOCD's](http://openocd.org) [bcm2835gpio.c file](https://github.com/arduino/OpenOCD/blob/master/src/jtag/drivers/bcm2835gpio.c).
+The **xvcpi** server runs on a Raspberry Pi which is connected, using JTAG, to the target device. It bitbangs the JTAG signals on the Pi's GPIO pins (through [pigpio](https://abyz.me.uk/rpi/pigpio/)). The bitbanging code was originally extracted from [OpenOCD's](http://openocd.org) [bcm2835gpio.c file](https://github.com/arduino/OpenOCD/blob/master/src/jtag/drivers/bcm2835gpio.c).
 
-Authors: Derek Mulcahy (https://github.com/derekmulcahy), https://github.com/strongleg, Carlos (https://github.com/carlosFPGA)
+Authors: Derek Mulcahy (https://github.com/derekmulcahy), https://github.com/strongleg, Carlos (https://github.com/carlosFPGA), Dhiru Kholia (https://github.com/kholia)
 
-Note: This software was tested on a WiFi-connected `Raspberry Pi 4 Model B` running `Raspberry Pi OS Lite (May-7th-2021)` in August-2021. The remote box was running Vivado 2021.1 against the EBAZ4205 FPGA Development Board.
+This is a fork of https://github.com/kholia/xvcpi, itself a clone of https://github.com/strongleg/xvcpi, https://github.com/carlosFPGA/xvcpi/ and https://github.com/derekmulcahy/xvcpi.
 
-Note 2: This is a portable, tested, maintained clone of https://github.com/strongleg/xvcpi, https://github.com/carlosFPGA/xvcpi/, and https://github.com/derekmulcahy/xvcpi projects.
+
+### Changes in this fork
+
+- **Larger shift vectors**: the server accepts shifts of up to 32 KB (was 2 KB), so Vivado needs fewer network round trips. This matters most when programming SPI flash, which Vivado does in many small steps.
+- **Option parsing fixed**: the pin options can be given in any order (before, each option also overwrote the pins after it), and `-v` turns on verbose output (before, it printed the usage and exited).
+- **Shift lengths are checked**: a negative or too large length closes the connection instead of being used.
+- **Ctrl+C exits cleanly** (before, the server kept running with pigpio shut down and logged an error for every GPIO write).
+- **Makefile links on current Raspberry Pi OS** (libraries after the object file).
+
 
 ### Tested RPi Boards
 
 - Raspberry Pi 4 Model B
-- Raspberry Pi 1 Model B+ (tested in August-2021)
+- Raspberry Pi 1 Model B+
 
 
 ### Wiring
 
 Note: The Raspberry Pi is a 3.3V device. Ensure that the target device and the Pi are **electrically compatible** before connecting them.
 
-JTAG uses 4 signals, TMS, TDI, TDO and, TCK. From the Raspberry Pi perspective, TMS, TDI and TCK are outputs, and TDO is an input.
+JTAG uses 4 signals, TMS, TDI, TDO and TCK. From the Raspberry Pi's side, TMS, TDI and TCK are outputs, and TDO is an input. A ground connection is also required: pin 9 is a conveniently placed GND.
 
-Note: The default pin mappings for the Raspberry Pi header are:
+The default pins (BCM GPIO numbers) are:
 
 ```
 TMS = GPIO 4, TDI = GPIO 22, TCK = GPIO 17, TDO = GPIO 27
 ```
 
-The pin mappings can be changed by optional flags of `xvcpi`: -c (for TCK), -m (for TMS), -i (for TDI), -o (for TDO).
-
-Recommended command-line:
-
-```
-sudo ./xvcpi -c 17 -m 4 -i 22 -o 27
-```
-
-Note: These pin mappings match the `./xc3sprog -c matrix_creator ...` pin mappings as well.
-
-In addition a ground connection is required - Pin 9 is a conveniently placed GND.
+They match the `xc3sprog -c matrix_creator` pins. Other pins can be chosen with `-c` (TCK), `-m` (TMS), `-i` (TDI) and `-o` (TDO).
 
 Note: XVC does not provide control of either SRST or TRST and **xvcpi** does not support a RST signal.
 
-![RPi Pinout](./raspi-gpio.png)
+![Raspberry Pi GPIO header](docs/pi-gpio-header.png)
 
-Image Credit: Raspberry Pi Foundation
+Image credit: Raspberry Pi Foundation. See also the [BCM numbering](docs/pi-gpio-bcm-numbering.png) (from [pinout.xyz](https://pinout.xyz/)) and the [pin table](docs/pi-gpio-pin-table.png).
 
 
-### Build Software
-
-```
-sudo apt install pigpio pigpio-tools git build-essential make
-```
+### Build
 
 ```
-git clone https://github.com/kholia/xvcpi.git
-
+sudo apt install pigpio git build-essential make
+git clone https://github.com/kkawkk/xvcpi.git
 cd xvcpi
-
 make
 ```
 
 
 ### Usage
 
-Start **xvcpi** on the Raspberry Pi. An optional -v flag can be used for verbose output.
+Start **xvcpi** on the Raspberry Pi (root is needed for GPIO access):
 
 ```
-sudo ./xvcpi -c 17 -m 4 -i 22 -o 27
+sudo ./xvcpi                                # default pins
+sudo ./xvcpi -c 17 -m 4 -i 22 -o 27         # pins given explicitly, in any order
+sudo ./xvcpi -v                             # verbose: log every command
 ```
 
+It prints the pins it uses at startup. Stop it with Ctrl+C.
 
-Select the `Add Xilinx Virtual Cable (XVC)` option in the `Hardware Manager` in
-Vivado and mention the `IP address` of the RPi.
+In Vivado's Hardware Manager, select `Add Xilinx Virtual Cable (XVC)` and enter the IP address of the Pi:
 
-![Vivado Usage](./Usage-in-Vivado.png)
+![Adding the XVC in Vivado](docs/vivado-add-xvc.png)
 
-More details:
-
-Vivado connects to **xvcpi** via an intermediate software server called `hw_server`. To allow Vivado "autodiscovery" of **xvcpi** via hw_server run:
+Vivado connects to **xvcpi** through its `hw_server`. To let hw_server find **xvcpi** by itself, start it with:
 
 ```
 hw_server -e 'set auto-open-servers xilinx-xvc:<xvcpi-server>:2542'
 ```
 
-Alternatively, the following tcl commands can be used in the Vivado Tcl console to initiate a connection.
+Or connect from the Vivado Tcl console:
 
 ```
 connect_hw_server
 open_hw_target -xvc_url <xvcpi-server>:2542
 ```
 
-Full instructions can be found in [ProdDoc_XVC_2014 3](ProdDoc_XVC_2014_3.pdf).
+Documentation:
+
+- [Xilinx XVC product guide (2014.3)](docs/xilinx-xvc-product-guide-2014.3.pdf): full instructions
+- [XVC 1.0 protocol](docs/xvc-protocol.md)
 
 
-### Alternate Usage
+### Speed
 
-The `xc3sprog` software supports using `RPi` as a wired JTAG cable.
+Bitbanging GPIO over the network is slow compared with a USB JTAG cable. Loading a bitstream into the FPGA is reasonably quick, but programming SPI flash through Vivado takes many small round trips; a wired network connection to the Pi helps. If speed matters, use a USB JTAG cable (e.g. an FT2232H board with `xc3sprog` or `openFPGALoader`), or run `openFPGALoader` on the Pi itself to program the flash without the network.
+
+
+### Alternative: xc3sprog on the Pi
+
+`xc3sprog` can use the Pi's GPIO pins as a JTAG cable directly:
 
 ```
 sudo apt-get install build-essential libusb-dev libftdi-dev wiringpi git cmake
@@ -113,13 +114,7 @@ make
 
 ```
 ./xc3sprog -c matrix_creator -j
-XC3SPROG (c) 2004-2011 xc3sprog project $Rev: 774 $ OS: Linux
-Free software: If you contribute nothing, expect nothing!
-Feedback on success/failure/enhancement requests:
-	http://sourceforge.net/mail/?group_id=170565
-Check Sourceforge for updates:
-	http://sourceforge.net/projects/xc3sprog/develop
-
+...
 JTAG loc.:   0  IDCODE: 0x4ba00477  Desc:      ARM_Cortex-M3_r1p1-01rel0 Rev: E  IR length:  4
 JTAG loc.:   1  IDCODE: 0x13722093  Desc:                        XC7Z010 Rev: A  IR length:  6
 ```
@@ -129,41 +124,21 @@ JTAG loc.:   1  IDCODE: 0x13722093  Desc:                        XC7Z010 Rev: A 
 ```
 
 
-### Rough Performance Stats ("Speed")
+### Tips
 
-If cost and ease-of-availability are the driving constraints (at the cost of
-speed), then this project is 'usable' and can probably suffice. If higher
-programming speed is a requirement, I recommend using `xc3sprog` with an
-FT2232H board.
-
-Other `xvcpi` forks may offer faster performance, perhaps at the cost of losing
-some portability across different RPi versions.
+If you see the `End of startup status: LOW` error message in Vivado, check the FPGA power supply's voltage and current ratings.
 
 
-### Documentation about GPIO
+### GPIO documentation
 
 - [Low Level Programming of the Raspberry Pi in C](http://www.pieter-jan.com/node/15)
-
 - [BCM2835 ARM Peripherals](https://www.raspberrypi.org/app/uploads/2012/02/BCM2835-ARM-Peripherals.pdf)
-
 - [GPIO pads control](https://es.scribd.com/doc/101830961/GPIO-Pads-Control2)
-
 - [The comprehensive GPIO Pinout guide for the Raspberry Pi](https://pinout.xyz/)
-
 - [BCM2835, BCM2836, BCM2837, BCM2837B0, BCM2711 documentation](https://www.raspberrypi.org/documentation/computers/processors.html)
 
 
-### Tips
-
-If you see the `End of startup status: LOW` error message in Vivado, check the
-FPGA power supply's voltage and current ratings.
-
-If cost and ease-of-availability are the driving constraints (at the cost of
-speed), then this project can suffice. If higher programming speed is a
-requirement, I recommend using `xc3sprog` with an FT2232H board.
-
-
-### Related Ideas / Projects
+### Related projects
 
 - https://github.com/kholia/Colorlight-5A-75B
 - https://github.com/kholia/xvc-esp32
@@ -186,3 +161,5 @@ Portions of "xvcpi.c" are derived from OpenOCD (http://openocd.org)
 
 "xvcpi.c" is licensed under CC0 1.0 Universal (http://creativecommons.org/publicdomain/zero/1.0/)
 by Derek Mulcahy.
+
+The [XVC 1.0 protocol description](docs/xvc-protocol.md) is Copyright 2015-2017 Xilinx, Inc., licensed under the Apache License, Version 2.0.
