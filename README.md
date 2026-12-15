@@ -20,6 +20,7 @@ This is a fork of https://github.com/kholia/xvcpi, itself a clone of https://git
 - **Shift lengths are checked**: a negative or too large length closes the connection instead of being used.
 - **Ctrl+C exits cleanly** (before, the server kept running with pigpio shut down and logged an error for every GPIO write).
 - **Makefile links on current Raspberry Pi OS** (libraries after the object file).
+- **Transfer statistics**: when Vivado disconnects, the server prints how many shifts it did, their sizes, and how the time split between waiting for Vivado (network round trips), receiving data, clocking the GPIOs and sending results.
 
 
 ### Tested RPi Boards

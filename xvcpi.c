@@ -99,6 +99,63 @@ static int gpio_init(void) {
 static int verbose = 0;
 
 //
+// Transfer statistics, printed when a client disconnects (end of a Vivado session), to
+// show where the time goes: waiting for the client between shifts (network round trip
+// plus Vivado's own work), receiving shift data, clocking it out on the GPIOs, or
+// sending the result back.
+//
+#define SIZE_BUCKETS 20 // shift sizes grouped by powers of two, in bits
+static struct {
+  struct timespec start;
+  unsigned long shifts, other_cmds;
+  unsigned long long bits;
+  unsigned long size_count[SIZE_BUCKETS];
+  unsigned long long size_bits[SIZE_BUCKETS];
+  double wait, recv, gpio, send; // seconds
+  int tck_period;                // last period asked for by settck, in ns
+} stats;
+
+static double now(void) {
+  struct timespec t;
+  clock_gettime(CLOCK_MONOTONIC, &t);
+  return t.tv_sec + t.tv_nsec * 1e-9;
+}
+
+static void stats_reset(void) {
+  memset(&stats, 0, sizeof stats);
+  clock_gettime(CLOCK_MONOTONIC, &stats.start);
+}
+
+static void stats_print(void) {
+  double total = now() - (stats.start.tv_sec + stats.start.tv_nsec * 1e-9);
+  if (stats.shifts == 0)
+    return;
+  fprintf(stderr, "\n--- transfer statistics ---\n");
+  fprintf(stderr, "connection time   : %8.2f s\n", total);
+  fprintf(stderr, "shifts            : %8lu (%lu other commands)\n", stats.shifts, stats.other_cmds);
+  fprintf(stderr, "bits shifted      : %8llu (%.2f MB of TDI data, %.0f bits/shift on average)\n", stats.bits,
+          stats.bits / 8e6, (double)stats.bits / stats.shifts);
+  fprintf(stderr, "TCK period asked  : %8d ns (ignored)\n", stats.tck_period);
+  fprintf(stderr, "time waiting      : %8.2f s %5.1f%%  for the next command (round trip + Vivado)\n", stats.wait,
+          100 * stats.wait / total);
+  fprintf(stderr, "time receiving    : %8.2f s %5.1f%%  shift data\n", stats.recv, 100 * stats.recv / total);
+  fprintf(stderr, "time on GPIO      : %8.2f s %5.1f%%  -> %.0f kbit/s while shifting\n", stats.gpio,
+          100 * stats.gpio / total, stats.gpio > 0 ? stats.bits / stats.gpio / 1e3 : 0);
+  fprintf(stderr, "time sending      : %8.2f s %5.1f%%  results\n", stats.send, 100 * stats.send / total);
+  double rest = total - stats.wait - stats.recv - stats.gpio - stats.send;
+  fprintf(stderr, "time elsewhere    : %8.2f s %5.1f%%  (idle between commands outside a shift run)\n", rest,
+          100 * rest / total);
+  fprintf(stderr, "average per shift : %8.1f us waiting, %.1f us on GPIO\n", 1e6 * stats.wait / stats.shifts,
+          1e6 * stats.gpio / stats.shifts);
+  fprintf(stderr, "shift sizes (bits)       count          bits   share of bits\n");
+  for (int b = 0; b < SIZE_BUCKETS; b++)
+    if (stats.size_count[b])
+      fprintf(stderr, "  %7u..%-7u %10lu %13llu %7.1f%%\n", b ? 1u << (b - 1) : 0, (1u << b) - 1,
+              stats.size_count[b], stats.size_bits[b], 100.0 * stats.size_bits[b] / stats.bits);
+  fprintf(stderr, "---------------------------\n");
+}
+
+//
 // Largest shift accepted: the XVC protocol calls it the vector length, in bytes.
 // Vivado splits its JTAG traffic into shifts of at most this size, and each shift is
 // one network round trip, so a bigger vector means fewer round trips (this matters
@@ -130,12 +187,16 @@ int handle_data(int fd) {
     char cmd[16];
     memset(cmd, 0, 16);
 
+    double t0 = now();
     if (sread(fd, cmd, 2) != 1)
       return 1;
+    double t1 = now();
+    stats.wait += t1 - t0;
 
     if (memcmp(cmd, "ge", 2) == 0) {
       if (sread(fd, cmd, 6) != 1)
         return 1;
+      stats.other_cmds++;
       memcpy(result, xvcInfo, strlen(xvcInfo));
       if (write(fd, result, strlen(xvcInfo)) != strlen(xvcInfo)) {
         perror("write");
@@ -149,6 +210,8 @@ int handle_data(int fd) {
     } else if (memcmp(cmd, "se", 2) == 0) {
       if (sread(fd, cmd, 9) != 1)
         return 1;
+      stats.other_cmds++;
+      memcpy(&stats.tck_period, cmd + 5, 4);
       memcpy(result, cmd + 5, 4);
       if (write(fd, result, 4) != 4) {
         perror("write");
@@ -188,6 +251,8 @@ int handle_data(int fd) {
       return 1;
     }
     memset(result, 0, nr_bytes);
+    double t2 = now();
+    stats.recv += t2 - t1;
 
     if (verbose) {
       printf("\tNumber of Bits  : %d\n", len);
@@ -237,11 +302,22 @@ int handle_data(int fd) {
     }
 
     gpio_write(0, 1, 0);
+    double t3 = now();
 
     if (write(fd, result, nr_bytes) != nr_bytes) {
       perror("write");
       return 1;
     }
+
+    int bucket = 0;
+    while (bucket < SIZE_BUCKETS - 1 && (len >> bucket) != 0)
+      bucket++;
+    stats.shifts++;
+    stats.bits += len;
+    stats.size_count[bucket]++;
+    stats.size_bits[bucket] += len;
+    stats.gpio += t3 - t2;
+    stats.send += now() - t3;
 
   } while (1);
   /* Note: Need to fix JTAG state updates, until then no exit is allowed */
@@ -344,6 +420,7 @@ int main(int argc, char **argv) {
             int optResult = setsockopt(newfd, IPPROTO_TCP, TCP_NODELAY, (char *)&flag, sizeof(int));
             if (optResult < 0)
               perror("TCP_NODELAY error");
+            stats_reset();
             if (newfd > maxfd) {
               maxfd = newfd;
             }
@@ -352,12 +429,14 @@ int main(int argc, char **argv) {
         } else if (handle_data(fd)) {
           if (verbose)
             printf("connection closed - fd %d\n", fd);
+          stats_print();
           close(fd);
           FD_CLR(fd, &conn);
         }
       } else if (FD_ISSET(fd, &except)) {
         if (verbose)
           printf("connection aborted - fd %d\n", fd);
+        stats_print();
         close(fd);
         FD_CLR(fd, &conn);
         if (fd == s)
