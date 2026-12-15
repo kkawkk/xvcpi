@@ -68,7 +68,13 @@ static void gpio_write(int tck, int tms, int tdi) {
     asm volatile("");
 }
 
-static void stop_running(int sig) { gpioTerminate(); }
+// Ctrl+C: release the GPIOs and quit. Returning instead would leave the program running
+// with pigpio shut down, so every following gpioWrite() would fail and log an error.
+static void stop_running(int sig) {
+  (void)sig;
+  gpioTerminate();
+  _exit(0);
+}
 
 static int gpio_init(void) {
   if (gpioInitialise() < 0) {
